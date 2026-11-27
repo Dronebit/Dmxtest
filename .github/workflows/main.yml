@@ -45,21 +45,35 @@ jobs:
 
           rm -rf test
 
-          # ---------- 2. app/build.gradle: compileSdk 36 ----------
+          # ---------- 2. app/build.gradle: compileSdk 36 + minSdk 21 ----------
           APP_GRADLE=$(ls android/app/build.gradle 2>/dev/null | head -1)
           if [ -n "$APP_GRADLE" ]; then
             sed -i -E 's/compileSdk\s*=\s*flutter\.compileSdkVersion/compileSdk = 36/g' "$APP_GRADLE"
             sed -i -E 's/compileSdkVersion\s+flutter\.compileSdkVersion/compileSdkVersion 36/g' "$APP_GRADLE"
             sed -i -E 's/compileSdk\s*=\s*[0-9]+/compileSdk = 36/g' "$APP_GRADLE"
             sed -i -E 's/compileSdkVersion\s+[0-9]+/compileSdkVersion 36/g' "$APP_GRADLE"
-            echo "--- app/build.gradle compileSdk ---"
-            grep -iE 'compilesdk' "$APP_GRADLE" || true
+
+            # minSdk -> 21 (NDK 27+ требование; flutter.minSdkVersion по умолчанию 21,
+            # но на всякий случай перебиваем жёстко)
+            sed -i -E 's/minSdk\s*=\s*flutter\.minSdkVersion/minSdk = 21/g' "$APP_GRADLE"
+            sed -i -E 's/minSdkVersion\s+flutter\.minSdkVersion/minSdkVersion 21/g' "$APP_GRADLE"
+            sed -i -E 's/minSdk\s*=\s*[0-9]+/minSdk = 21/g' "$APP_GRADLE"
+            sed -i -E 's/minSdkVersion\s+[0-9]+/minSdkVersion 21/g' "$APP_GRADLE"
+
+            echo "--- app/build.gradle sdk ---"
+            grep -iE 'compilesdk|minsdk' "$APP_GRADLE" || true
           fi
 
-          # ---------- 3. root/build.gradle: subprojects compileSdk ----------
+          # ---------- 3. root/build.gradle: subprojects override ----------
           ROOT_GRADLE="android/build.gradle"
           if [ -f "$ROOT_GRADLE" ] && ! grep -q 'compileSdkVersion 36' "$ROOT_GRADLE"; then
             printf '\n\nsubprojects {\n    afterEvaluate { project ->\n        if (project.plugins.hasPlugin("com.android.application") || project.plugins.hasPlugin("com.android.library")) {\n            project.android {\n                compileSdkVersion 36\n            }\n        }\n    }\n}\n' >> "$ROOT_GRADLE"
+          fi
+
+          # ---------- 3b. gradle.properties: подавить CXX1110 на всякий ----------
+          GP="android/gradle.properties"
+          if [ -f "$GP" ] && ! grep -q 'ndk.suppressMinSdkVersionError' "$GP"; then
+            printf '\nandroid.ndk.suppressMinSdkVersionError=21\n' >> "$GP"
           fi
 
           # ---------- 4. AndroidManifest: USB host + attach intent ----------
@@ -121,8 +135,6 @@ jobs:
 
           GRADLE_FILE="$PLUGIN_DIR/android/build.gradle"
           echo "Patching: $GRADLE_FILE"
-          echo "=========== BEFORE ==========="
-          cat "$GRADLE_FILE"
 
           cat > "$GRADLE_FILE" <<'GRADLE'
           group 'org.sigrok.flutter_libserialport'
@@ -163,7 +175,7 @@ jobs:
               }
 
               defaultConfig {
-                  minSdkVersion 19
+                  minSdkVersion 21
               }
 
               lintOptions {
@@ -187,6 +199,7 @@ jobs:
 
           grep -q 'mavenCentral' "$GRADLE_FILE" || { echo "::error::mavenCentral missing"; exit 1; }
           grep -q 'namespace ' "$GRADLE_FILE" || { echo "::error::namespace missing"; exit 1; }
+          grep -q 'minSdkVersion 21' "$GRADLE_FILE" || { echo "::error::minSdk not 21"; exit 1; }
           if grep -q 'jcenter' "$GRADLE_FILE"; then
             echo "::error::jcenter still present"; exit 1
           fi
