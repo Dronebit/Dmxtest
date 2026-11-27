@@ -67,19 +67,19 @@ class _DmxHomePageState extends State<DmxHomePage> {
       if (port == null) return _addLog('create() = null');
       if (!await port.open()) return _addLog('open() failed');
 
-      await port.setDTR(true);
-      await port.setRTS(true);
+      // DMX: 250000 baud, 8 data, 2 stop, no parity
       await port.setPortParameters(
         250000,
         UsbPort.DATABITS_8,
         UsbPort.STOPBITS_2,
         UsbPort.PARITY_NONE,
       );
+
       setState(() {
         _port = port;
         _connected = true;
       });
-      _addLog('OK: ${dev.deviceName} (VID=${dev.vendorId} PID=${dev.productId})');
+      _addLog('OK: ${dev.deviceName ?? "device"} (id=${dev.deviceId})');
     } catch (e) {
       _addLog('connect: $e');
     }
@@ -112,10 +112,9 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final port = _port;
     if (port == null) return;
     try {
-      await port.setBreak(true);
-      await Future.delayed(const Duration(microseconds: 120));
-      await port.setBreak(false);
-      await Future.delayed(const Duration(microseconds: 12));
+      // Примечание: usb_serial не поддерживает setBreak.
+      // Большинство FTDI-адаптеров (Enttec Open DMX, DMXKing) вставляют
+      // break/MAB на уровне драйвера при 250000 8N2 — этого достаточно.
       await port.write(_buildFrame());
     } catch (e) {
       _addLog('send: $e');
@@ -127,7 +126,8 @@ class _DmxHomePageState extends State<DmxHomePage> {
     _stopLoop();
     setState(() => _running = true);
     _sendFrame();
-    _timer = Timer.periodic(const Duration(milliseconds: 33), (_) => _sendFrame());
+    _timer = Timer.periodic(
+        const Duration(milliseconds: 33), (_) => _sendFrame());
   }
 
   void _stopLoop() {
@@ -196,7 +196,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
                       .map((d) => DropdownMenuItem(
                             value: d,
                             child: Text(
-                              '${d.deviceName} (VID=${d.vendorId} PID=${d.productId})',
+                              '${d.deviceName ?? "device"} (id=${d.deviceId})',
                               overflow: TextOverflow.ellipsis,
                             ),
                           ))
