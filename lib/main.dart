@@ -26,7 +26,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
   static const int _columns = 32;
 
   // ---------- USB ----------
-  final UsbSerial _usb = UsbSerial(); // ← экземпляр, а не static-вызовы
+  final UsbSerial _usb = UsbSerial.instance; // ← экземпляр, а не static-вызовы
   List<UsbDevice> _devices = [];
   UsbDevice? _selected;
   UsbSerialPort? _port;
