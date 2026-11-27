@@ -1,0 +1,15 @@
+name: dmx_test
+description: DMX over USB-OTG test app
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  usb_serial: ^0.5.2
+
+flutter:
+  uses-material-design: true
