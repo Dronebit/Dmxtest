@@ -26,11 +26,30 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Scaffold Android + patch project files
+      - name: Sanity-check pubspec
+        run: |
+          set -e
+          echo "--- pubspec.yaml dependencies ---"
+          sed -n '/^dependencies:/,/^dev_dependencies:/p' pubspec.yaml || true
+
+          if ! grep -q 'usb_serial_next:' pubspec.yaml; then
+            echo "::error::pubspec.yaml must declare usb_serial_next"
+            exit 1
+          fi
+          if grep -q 'flutter_libserialport:' pubspec.yaml; then
+            echo "::error::pubspec.yaml still references flutter_libserialport — remove it"
+            exit 1
+          fi
+          if grep -qE '^\s+usb_serial:' pubspec.yaml; then
+            echo "::error::pubspec.yaml still references usb_serial (old) — replace with usb_serial_next"
+            exit 1
+          fi
+          echo "pubspec OK"
+
+      - name: Scaffold Android + USB manifest
         run: |
           set -e
 
-          # ---------- 1. Scaffold ----------
           if [ ! -d "android" ]; then
             PROJECT_NAME=$(grep '^name:' pubspec.yaml | awk '{print $2}')
             PROJECT_NAME=$(echo "$PROJECT_NAME" \
@@ -42,9 +61,7 @@ jobs:
             flutter create . --project-name "$PROJECT_NAME" --platforms=android
           fi
 
-          rm -rf test
-
-          # ---------- 2. app/build.gradle: compileSdk 36 + minSdk 21 ----------
+          # compileSdk 36 / minSdk 21
           APP_GRADLE=$(ls android/app/build.gradle 2>/dev/null | head -1)
           if [ -n "$APP_GRADLE" ]; then
             sed -i -E 's/compileSdk\s*=\s*flutter\.compileSdkVersion/compileSdk = 36/g' "$APP_GRADLE"
@@ -55,36 +72,14 @@ jobs:
             sed -i -E 's/minSdkVersion\s+flutter\.minSdkVersion/minSdkVersion 21/g' "$APP_GRADLE"
             sed -i -E 's/minSdk\s*=\s*[0-9]+/minSdk = 21/g' "$APP_GRADLE"
             sed -i -E 's/minSdkVersion\s+[0-9]+/minSdkVersion 21/g' "$APP_GRADLE"
-            echo "--- app/build.gradle sdk ---"
-            grep -iE 'compilesdk|minsdk' "$APP_GRADLE" || true
           fi
 
-          # ---------- 3. root/build.gradle: subprojects override ----------
-          ROOT_GRADLE="android/build.gradle"
-          if [ -f "$ROOT_GRADLE" ] && ! grep -q 'compileSdkVersion 36' "$ROOT_GRADLE"; then
-            printf '\n\nsubprojects {\n    afterEvaluate { project ->\n        if (project.plugins.hasPlugin("com.android.application") || project.plugins.hasPlugin("com.android.library")) {\n            project.android {\n                compileSdkVersion 36\n            }\n        }\n    }\n}\n' >> "$ROOT_GRADLE"
-          fi
-
-          # ---------- 3b. gradle.properties: страховки ----------
-          GP="android/gradle.properties"
-          if [ -f "$GP" ]; then
-            if ! grep -q 'ndk.suppressMinSdkVersionError' "$GP"; then
-              printf '\nandroid.ndk.suppressMinSdkVersionError=21\n' >> "$GP"
-            fi
-            if ! grep -q 'kotlin.jvm.target.validation.mode' "$GP"; then
-              printf '\nkotlin.jvm.target.validation.mode=warning\n' >> "$GP"
-            fi
-            echo "--- gradle.properties tail ---"
-            tail -10 "$GP"
-          fi
-
-          # ---------- 4. AndroidManifest: USB host + attach intent ----------
+          # USB host + USB_DEVICE_ATTACHED intent-filter + meta-data
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ]; then
             if ! grep -q 'android.hardware.usb.host' "$MANIFEST"; then
               sed -i 's|<application|<uses-feature android:name="android.hardware.usb.host" android:required="true"/>\n    <application|' "$MANIFEST"
             fi
-
             if ! grep -q 'USB_DEVICE_ATTACHED' "$MANIFEST"; then
               awk '
                 /<\/intent-filter>/ && !done {
@@ -101,11 +96,10 @@ jobs:
                 { print }
               ' "$MANIFEST" > "$MANIFEST.tmp" && mv "$MANIFEST.tmp" "$MANIFEST"
             fi
-
             sed -i 's|android:name="${applicationName}"||' "$MANIFEST" || true
           fi
 
-          # ---------- 5. device_filter.xml ----------
+          # device_filter.xml
           XML_DIR="android/app/src/main/res/xml"
           mkdir -p "$XML_DIR"
           cat > "$XML_DIR/device_filter.xml" <<'XML'
@@ -121,102 +115,32 @@ jobs:
       - name: flutter pub get
         run: flutter pub get
 
-      - name: Patch flutter_libserialport build.gradle
+      - name: Verify deps in pub cache
         run: |
           set -e
-          PLUGIN_DIR=$(find "$HOME/.pub-cache/hosted" -maxdepth 3 -type d -name 'flutter_libserialport-*' | sort -V | tail -1)
-          if [ -z "${PLUGIN_DIR:-}" ]; then
-            echo "::error::flutter_libserialport not found in pub cache"
+          echo "--- pub cache usb_serial* ---"
+          ls -d "$HOME/.pub-cache/hosted/pub.dev"/usb_serial* 2>/dev/null || echo "(none)"
+
+          if [ ! -d "$HOME/.pub-cache/hosted/pub.dev" ]; then
+            echo "::error::pub cache missing"
             exit 1
           fi
 
-          GRADLE_FILE="$PLUGIN_DIR/android/build.gradle"
-          echo "Patching: $GRADLE_FILE"
-
-          cat > "$GRADLE_FILE" <<'GRADLE'
-          group 'org.sigrok.flutter_libserialport'
-          version '1.0-SNAPSHOT'
-
-          buildscript {
-              ext.kotlin_version = '1.9.22'
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-              dependencies {
-                  classpath 'com.android.tools.build:gradle:8.1.0'
-                  classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
-              }
-          }
-
-          rootProject.allprojects {
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-
-          apply plugin: 'com.android.library'
-          apply plugin: 'kotlin-android'
-
-          android {
-              namespace "org.sigrok.flutter_libserialport"
-              compileSdkVersion 36
-
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_11
-                  targetCompatibility JavaVersion.VERSION_11
-              }
-
-              kotlinOptions {
-                  jvmTarget = '11'
-              }
-
-              sourceSets {
-                  main.java.srcDirs += 'src/main/kotlin'
-              }
-
-              defaultConfig {
-                  minSdkVersion 21
-              }
-
-              lintOptions {
-                  disable 'InvalidPackage'
-              }
-
-              externalNativeBuild {
-                  cmake {
-                      path "libserialport/CMakeLists.txt"
-                  }
-              }
-          }
-
-          dependencies {
-              implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
-          }
-          GRADLE
-
-          echo "=========== AFTER ==========="
-          cat "$GRADLE_FILE"
-
-          grep -q 'mavenCentral' "$GRADLE_FILE" || { echo "::error::mavenCentral missing"; exit 1; }
-          grep -q 'namespace ' "$GRADLE_FILE" || { echo "::error::namespace missing"; exit 1; }
-          grep -q 'minSdkVersion 21' "$GRADLE_FILE" || { echo "::error::minSdk not 21"; exit 1; }
-          grep -q "jvmTarget = '11'" "$GRADLE_FILE" || { echo "::error::jvmTarget not 11"; exit 1; }
-          grep -q 'VERSION_11' "$GRADLE_FILE" || { echo "::error::compileOptions not 11"; exit 1; }
-          if grep -q 'jcenter' "$GRADLE_FILE"; then
-            echo "::error::jcenter still present"; exit 1
+          if ! ls -d "$HOME/.pub-cache/hosted/pub.dev"/usb_serial_next-* >/dev/null 2>&1; then
+            echo "::error::usb_serial_next not in pub cache after pub get"
+            exit 1
           fi
+          echo "usb_serial_next found — OK"
 
       - name: Analyze
-        run: flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Build release APK
-        run: flutter build apk --release --no-pub
+        run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v5
         with:
           name: app-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error до
+          if-no-files-found: error
