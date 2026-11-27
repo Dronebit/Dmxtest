@@ -26,12 +26,10 @@ class _DmxHomePageState extends State<DmxHomePage> {
   static const int _columns = 32;
 
   // ---------- USB ----------
+  final UsbSerial _usb = UsbSerial(); // ← экземпляр, а не static-вызовы
   List<UsbDevice> _devices = [];
   UsbDevice? _selected;
-
-  // UsbSerialPort, не SerialPort — иначе setBreak недоступен
   UsbSerialPort? _port;
-
   bool _connected = false;
   bool _running = false;
   Timer? _timer;
@@ -39,7 +37,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   // ---------- DMX ----------
   final List<bool> _channels = List<bool>.filled(_channelCount, false);
-  int _level = 128; // 50%
+  int _level = 128;
 
   @override
   void initState() {
@@ -49,7 +47,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   Future<void> _refreshDevices() async {
     try {
-      final list = await UsbSerial.listDevices();
+      final list = await _usb.listDevices(); // ← через экземпляр
       if (!mounted) return;
       setState(() {
         _devices = list;
@@ -66,8 +64,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final dev = _selected;
     if (dev == null) return;
     try {
-      // UsbSerial.open возвращает UsbSerialPort, у которого есть setBreak
-      final port = await UsbSerial.open(
+      final port = await _usb.open( // ← через экземпляр
         dev,
         config: const SerialConfig(
           baudRate: 250000,
@@ -76,7 +73,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
           parity: Parity.none,
         ),
       );
-
       setState(() {
         _port = port;
         _connected = true;
@@ -102,7 +98,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   Uint8List _buildFrame() {
     final f = Uint8List(_channelCount + 1);
-    f[0] = 0x00; // DMX start code
+    f[0] = 0x00;
     final v = _level.clamp(0, 255);
     for (int i = 0; i < _channelCount; i++) {
       f[i + 1] = _channels[i] ? v : 0;
@@ -114,12 +110,10 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final port = _port;
     if (port == null) return;
     try {
-      // setBreak доступен, т.к. _port имеет тип UsbSerialPort
       await port.setBreak(true);
       await Future.delayed(const Duration(microseconds: 120));
       await port.setBreak(false);
       await Future.delayed(const Duration(microseconds: 12));
-
       await port.write(_buildFrame());
     } catch (e) {
       _addLog('send: $e');
@@ -213,7 +207,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
                 icon: const Icon(Icons.refresh),
               ),
             ]),
-
             Wrap(spacing: 8, runSpacing: 8, children: [
               ElevatedButton(
                 onPressed: _connected ? _disconnect : _connect,
@@ -237,7 +230,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
                 child: const Text('All OFF'),
               ),
             ]),
-
             const SizedBox(height: 6),
             Text('Level = $_level (${(_level / 255 * 100).round()}%)',
                 style: const TextStyle(fontSize: 13)),
@@ -249,13 +241,11 @@ class _DmxHomePageState extends State<DmxHomePage> {
               label: _level.toString(),
               onChanged: (v) => setState(() => _level = v.round()),
             ),
-
             Text(
               'Зажми палец и веди по сетке — каналы будут включаться/выключаться',
               style: TextStyle(fontSize: 11, color: Colors.grey[600]),
             ),
             const SizedBox(height: 6),
-
             Expanded(
               child: DmxChannelGrid(
                 channels: _channels,
@@ -265,9 +255,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
                 onPaint: _setChannel,
               ),
             ),
-
             const SizedBox(height: 6),
-
             SizedBox(
               height: 70,
               child: Container(
@@ -294,8 +282,9 @@ class _DmxHomePageState extends State<DmxHomePage> {
 }
 
 // ================================================================
-// 512-channel grid (без изменений)
+// 512-channel grid
 // ================================================================
+
 class DmxChannelGrid extends StatelessWidget {
   final List<bool> channels;
   final int crossAxisCount;
@@ -322,7 +311,6 @@ class DmxChannelGrid extends StatelessWidget {
         activeColor: activeColor,
         inactiveColor: inactiveColor,
       );
-
       return _PaintableGrid(
         size: size,
         crossAxisCount: crossAxisCount,
@@ -463,13 +451,11 @@ class _GridPainter extends CustomPainter {
     final rows = (channels.length / cols).ceil();
     final cw = size.width / cols;
     final ch = size.height / rows;
-
     final fill = Paint()..style = PaintingStyle.fill;
     final border = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.5
       ..color = const Color(0x88000000);
-
     for (int i = 0; i < channels.length; i++) {
       final col = i % cols;
       final row = i ~/ cols;
