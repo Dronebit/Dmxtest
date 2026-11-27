@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:flutter_libserialport/flutter_libserialport.dart';
+import 'package:usb_serial_next/usb_serial_next.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -23,11 +23,12 @@ class DmxHomePage extends StatefulWidget {
 
 class _DmxHomePageState extends State<DmxHomePage> {
   static const int _channelCount = 512;
-  static const int _columns = 32; // 32 x 16 = 512
+  static const int _columns = 32;
 
-  // ---------- Serial ----------
-  List<String> _ports = [];
-  String? _selectedPort;
+  // ---------- USB ----------
+  final UsbSerial _usb = UsbSerial.instance;
+  List<UsbDevice> _devices = [];
+  UsbDevice? _selected;
   SerialPort? _port;
   bool _connected = false;
   bool _running = false;
@@ -36,66 +37,57 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   // ---------- DMX ----------
   final List<bool> _channels = List<bool>.filled(_channelCount, false);
-  int _level = 128; // 50% по умолчанию
+  int _level = 128; // 50%
 
   @override
   void initState() {
     super.initState();
-    _refreshPorts();
+    _refreshDevices();
   }
 
-  void _refreshPorts() {
+  Future<void> _refreshDevices() async {
     try {
-      final ports = SerialPort.availablePorts;
+      final list = await _usb.listDevices();
       if (!mounted) return;
       setState(() {
-        _ports = ports;
-        if (_selectedPort != null && !ports.contains(_selectedPort)) {
-          _selectedPort = null;
-        }
-        _selectedPort ??= ports.isNotEmpty ? ports.first : null;
+        _devices = list;
+        if (_selected != null && !list.contains(_selected)) _selected = null;
+        _selected ??= list.isNotEmpty ? list.first : null;
       });
-      _addLog('Ports: ${ports.length}');
+      _addLog('Devices: ${list.length}');
     } catch (e) {
-      _addLog('listPorts: $e');
+      _addLog('listDevices: $e');
     }
   }
 
   Future<void> _connect() async {
-    final name = _selectedPort;
-    if (name == null) return;
+    final dev = _selected;
+    if (dev == null) return;
     try {
-      final port = SerialPort(name);
-      if (!port.openReadWrite()) {
-        _addLog('openReadWrite failed: ${SerialPort.lastError}');
-        port.dispose();
-        return;
-      }
-
-      // DMX: 250000 baud, 8 data bits, 2 stop bits, no parity, no flow control
-      final config = SerialPortConfig()
-        ..baudRate = 250000
-        ..bits = 8
-        ..stopBits = 2
-        ..parity = SerialPortParity.none
-        ..setFlowControl(SerialPortFlowControl.none);
-      port.config = config;
+      final port = await _usb.open(
+        dev,
+        config: const SerialConfig(
+          baudRate: 250000,
+          dataBits: 8,
+          stopBits: StopBits.two,
+          parity: Parity.none,
+        ),
+      );
 
       setState(() {
         _port = port;
         _connected = true;
       });
-      _addLog('OK: $name');
+      _addLog('OK: ${dev.vendorId.toString()}:${dev.productId.toString()}');
     } catch (e) {
       _addLog('connect: $e');
     }
   }
 
-  void _disconnect() {
+  Future<void> _disconnect() async {
     _stopLoop();
     try {
-      _port?.close();
-      _port?.dispose();
+      await _port?.close();
     } catch (_) {}
     if (!mounted) return;
     setState(() {
@@ -119,11 +111,13 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final port = _port;
     if (port == null) return;
     try {
-      // Примечание: libserialport не умеет явный setBreak.
-      // Большинство FTDI-адаптеров (Enttec Open DMX, DMXKing) вставляют
-      // break/MAB на уровне драйвера при 250000 8N2 — этого достаточно.
-      final frame = _buildFrame();
-      port.write(frame, timeout: 1000);
+      // Корректный DMX break + MAB
+      await port.setBreak(true);
+      await Future.delayed(const Duration(microseconds: 120));
+      await port.setBreak(false);
+      await Future.delayed(const Duration(microseconds: 12));
+
+      await port.write(_buildFrame());
     } catch (e) {
       _addLog('send: $e');
     }
@@ -167,10 +161,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
   @override
   void dispose() {
     _stopLoop();
-    try {
-      _port?.close();
-      _port?.dispose();
-    } catch (_) {}
+    _port?.close();
     super.dispose();
   }
 
@@ -196,29 +187,30 @@ class _DmxHomePageState extends State<DmxHomePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // -------- Port select --------
             Row(children: [
               Expanded(
-                child: DropdownButton<String>(
-                  value: _selectedPort,
+                child: DropdownButton<UsbDevice>(
+                  value: _selected,
                   isExpanded: true,
-                  hint: const Text('Serial port'),
-                  items: _ports
-                      .map((p) => DropdownMenuItem(
-                            value: p,
-                            child: Text(p, overflow: TextOverflow.ellipsis),
+                  hint: const Text('USB device'),
+                  items: _devices
+                      .map((d) => DropdownMenuItem(
+                            value: d,
+                            child: Text(
+                              'VID:${d.vendorId} PID:${d.productId}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ))
                       .toList(),
-                  onChanged: (p) => setState(() => _selectedPort = p),
+                  onChanged: (d) => setState(() => _selected = d),
                 ),
               ),
               IconButton(
-                onPressed: _refreshPorts,
+                onPressed: _refreshDevices,
                 icon: const Icon(Icons.refresh),
               ),
             ]),
 
-            // -------- Controls --------
             Wrap(spacing: 8, runSpacing: 8, children: [
               ElevatedButton(
                 onPressed: _connected ? _disconnect : _connect,
@@ -243,7 +235,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
               ),
             ]),
 
-            // -------- Level slider --------
             const SizedBox(height: 6),
             Text('Level = $_level (${(_level / 255 * 100).round()}%)',
                 style: const TextStyle(fontSize: 13)),
@@ -256,14 +247,12 @@ class _DmxHomePageState extends State<DmxHomePage> {
               onChanged: (v) => setState(() => _level = v.round()),
             ),
 
-            // -------- Hint --------
             Text(
               'Зажми палец и веди по сетке — каналы будут включаться/выключаться',
               style: TextStyle(fontSize: 11, color: Colors.grey[600]),
             ),
             const SizedBox(height: 6),
 
-            // -------- 512-channel grid --------
             Expanded(
               child: DmxChannelGrid(
                 channels: _channels,
@@ -276,7 +265,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
             const SizedBox(height: 6),
 
-            // -------- Log --------
             SizedBox(
               height: 70,
               child: Container(
@@ -303,7 +291,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 }
 
 // ================================================================
-// Grid widget: рисует кнопки и ловит «рисование пальцем»
+// Grid widget (без изменений)
 // ================================================================
 class DmxChannelGrid extends StatelessWidget {
   final List<bool> channels;
@@ -366,7 +354,7 @@ class _PaintableGrid extends StatefulWidget {
 }
 
 class _PaintableGridState extends State<_PaintableGrid> {
-  bool? _paintValue; // true = включаем, false = выключаем, null = не рисуем
+  bool? _paintValue;
   Offset? _lastPos;
   final Set<int> _paintedThisGesture = {};
 
