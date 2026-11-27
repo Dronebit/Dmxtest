@@ -1,4 +1,4 @@
-name: Dmxtest
+name: dmxtest
 description: DMX over USB-OTG test app
 publish_to: 'none'
 version: 1.0.0+1
