@@ -26,10 +26,12 @@ class _DmxHomePageState extends State<DmxHomePage> {
   static const int _columns = 32;
 
   // ---------- USB ----------
-  final UsbSerial _usb = UsbSerial.instance;
   List<UsbDevice> _devices = [];
   UsbDevice? _selected;
-  SerialPort? _port;
+
+  // UsbSerialPort, не SerialPort — иначе setBreak недоступен
+  UsbSerialPort? _port;
+
   bool _connected = false;
   bool _running = false;
   Timer? _timer;
@@ -47,7 +49,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   Future<void> _refreshDevices() async {
     try {
-      final list = await _usb.listDevices();
+      final list = await UsbSerial.listDevices();
       if (!mounted) return;
       setState(() {
         _devices = list;
@@ -64,7 +66,8 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final dev = _selected;
     if (dev == null) return;
     try {
-      final port = await _usb.open(
+      // UsbSerial.open возвращает UsbSerialPort, у которого есть setBreak
+      final port = await UsbSerial.open(
         dev,
         config: const SerialConfig(
           baudRate: 250000,
@@ -78,7 +81,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
         _port = port;
         _connected = true;
       });
-      _addLog('OK: ${dev.vendorId.toString()}:${dev.productId.toString()}');
+      _addLog('OK: ${dev.vendorId}:${dev.productId}');
     } catch (e) {
       _addLog('connect: $e');
     }
@@ -111,7 +114,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final port = _port;
     if (port == null) return;
     try {
-      // Корректный DMX break + MAB
+      // setBreak доступен, т.к. _port имеет тип UsbSerialPort
       await port.setBreak(true);
       await Future.delayed(const Duration(microseconds: 120));
       await port.setBreak(false);
@@ -291,7 +294,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 }
 
 // ================================================================
-// Grid widget (без изменений)
+// 512-channel grid (без изменений)
 // ================================================================
 class DmxChannelGrid extends StatelessWidget {
   final List<bool> channels;
