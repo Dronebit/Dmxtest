@@ -18,7 +18,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
-          java-version: '21'
+          java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -39,7 +39,6 @@ jobs:
               | sed -E 's/^_+|_+$//g' \
               | sed -E 's/^([0-9])/p_\1/')
             [ -z "$PROJECT_NAME" ] && PROJECT_NAME="dmxtest"
-            echo "Using project name: $PROJECT_NAME"
             flutter create . --project-name "$PROJECT_NAME" --platforms=android
           fi
 
@@ -52,14 +51,10 @@ jobs:
             sed -i -E 's/compileSdkVersion\s+flutter\.compileSdkVersion/compileSdkVersion 36/g' "$APP_GRADLE"
             sed -i -E 's/compileSdk\s*=\s*[0-9]+/compileSdk = 36/g' "$APP_GRADLE"
             sed -i -E 's/compileSdkVersion\s+[0-9]+/compileSdkVersion 36/g' "$APP_GRADLE"
-
-            # minSdk -> 21 (NDK 27+ требование; flutter.minSdkVersion по умолчанию 21,
-            # но на всякий случай перебиваем жёстко)
             sed -i -E 's/minSdk\s*=\s*flutter\.minSdkVersion/minSdk = 21/g' "$APP_GRADLE"
             sed -i -E 's/minSdkVersion\s+flutter\.minSdkVersion/minSdkVersion 21/g' "$APP_GRADLE"
             sed -i -E 's/minSdk\s*=\s*[0-9]+/minSdk = 21/g' "$APP_GRADLE"
             sed -i -E 's/minSdkVersion\s+[0-9]+/minSdkVersion 21/g' "$APP_GRADLE"
-
             echo "--- app/build.gradle sdk ---"
             grep -iE 'compilesdk|minsdk' "$APP_GRADLE" || true
           fi
@@ -70,10 +65,17 @@ jobs:
             printf '\n\nsubprojects {\n    afterEvaluate { project ->\n        if (project.plugins.hasPlugin("com.android.application") || project.plugins.hasPlugin("com.android.library")) {\n            project.android {\n                compileSdkVersion 36\n            }\n        }\n    }\n}\n' >> "$ROOT_GRADLE"
           fi
 
-          # ---------- 3b. gradle.properties: подавить CXX1110 на всякий ----------
+          # ---------- 3b. gradle.properties: страховки ----------
           GP="android/gradle.properties"
-          if [ -f "$GP" ] && ! grep -q 'ndk.suppressMinSdkVersionError' "$GP"; then
-            printf '\nandroid.ndk.suppressMinSdkVersionError=21\n' >> "$GP"
+          if [ -f "$GP" ]; then
+            if ! grep -q 'ndk.suppressMinSdkVersionError' "$GP"; then
+              printf '\nandroid.ndk.suppressMinSdkVersionError=21\n' >> "$GP"
+            fi
+            if ! grep -q 'kotlin.jvm.target.validation.mode' "$GP"; then
+              printf '\nkotlin.jvm.target.validation.mode=warning\n' >> "$GP"
+            fi
+            echo "--- gradle.properties tail ---"
+            tail -10 "$GP"
           fi
 
           # ---------- 4. AndroidManifest: USB host + attach intent ----------
@@ -101,8 +103,6 @@ jobs:
             fi
 
             sed -i 's|android:name="${applicationName}"||' "$MANIFEST" || true
-            echo "--- manifest head ---"
-            head -40 "$MANIFEST"
           fi
 
           # ---------- 5. device_filter.xml ----------
@@ -117,8 +117,6 @@ jobs:
               <usb-device vendor-id="1659" />
           </resources>
           XML
-          echo "--- device_filter.xml ---"
-          cat "$XML_DIR/device_filter.xml"
 
       - name: flutter pub get
         run: flutter pub get
@@ -129,7 +127,6 @@ jobs:
           PLUGIN_DIR=$(find "$HOME/.pub-cache/hosted" -maxdepth 3 -type d -name 'flutter_libserialport-*' | sort -V | tail -1)
           if [ -z "${PLUGIN_DIR:-}" ]; then
             echo "::error::flutter_libserialport not found in pub cache"
-            find "$HOME/.pub-cache" -maxdepth 4 -type d -name 'flutter_libserialport*' || true
             exit 1
           fi
 
@@ -166,8 +163,13 @@ jobs:
               namespace "org.sigrok.flutter_libserialport"
               compileSdkVersion 36
 
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_11
+                  targetCompatibility JavaVersion.VERSION_11
+              }
+
               kotlinOptions {
-                  jvmTarget = '1.8'
+                  jvmTarget = '11'
               }
 
               sourceSets {
@@ -200,6 +202,8 @@ jobs:
           grep -q 'mavenCentral' "$GRADLE_FILE" || { echo "::error::mavenCentral missing"; exit 1; }
           grep -q 'namespace ' "$GRADLE_FILE" || { echo "::error::namespace missing"; exit 1; }
           grep -q 'minSdkVersion 21' "$GRADLE_FILE" || { echo "::error::minSdk not 21"; exit 1; }
+          grep -q "jvmTarget = '11'" "$GRADLE_FILE" || { echo "::error::jvmTarget not 11"; exit 1; }
+          grep -q 'VERSION_11' "$GRADLE_FILE" || { echo "::error::compileOptions not 11"; exit 1; }
           if grep -q 'jcenter' "$GRADLE_FILE"; then
             echo "::error::jcenter still present"; exit 1
           fi
@@ -215,4 +219,4 @@ jobs:
         with:
           name: app-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error
+          if-no-files-found: error до
