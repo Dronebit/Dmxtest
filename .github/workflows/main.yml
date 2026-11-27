@@ -18,7 +18,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: 'zulu'
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -26,109 +26,82 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Scaffold Android platform (only if missing)
+      - name: Scaffold Android + patch build files
         run: |
+          set -e
+
+          # ---------- 1. Scaffold ----------
           if [ ! -d "android" ]; then
             PROJECT_NAME=$(grep '^name:' pubspec.yaml | awk '{print $2}')
             flutter create . --project-name "$PROJECT_NAME" --platforms=android
           fi
 
-      - name: Patch gradle (compileSdk 36, disable lintVital)
-        run: |
-          GRADLE_FILE=$(ls android/app/build.gradle* 2>/dev/null | head -1)
-          [ -z "$GRADLE_FILE" ] && { echo "no build.gradle found"; exit 1; }
-
-          # compileSdk -> 36 (usb_serial транзитивно тянет androidx, 36 безопасно)
-          sed -i -E 's/compileSdk\s*=\s*flutter\.compileSdkVersion/compileSdk = 36/g' "$GRADLE_FILE"
-          sed -i -E 's/compileSdkVersion\s+flutter\.compileSdkVersion/compileSdkVersion 36/g' "$GRADLE_FILE"
-          sed -i -E 's/compileSdk\s*=\s*3[0-9]/compileSdk = 36/g' "$GRADLE_FILE"
-          sed -i -E 's/compileSdkVersion\s+3[0-9]/compileSdkVersion 36/g' "$GRADLE_FILE"
-
-          # Отключаем lintVital в самом gradle, чтобы не зависеть от -x при сборке
-          python3 - "$GRADLE_FILE" <<'PY'
-import re, sys
-path = sys.argv[1]
-src = open(path).read()
-if 'checkReleaseBuilds' not in src:
-    m = re.search(r'(compileSdk(?:Version)?\s*=?\s*[^\n]+\n)', src)
-    if m:
-        block = ('    lint {\n'
-                 '        checkReleaseBuilds = false\n'
-                 '        abortOnError = false\n'
-                 '    }\n')
-        src = src[:m.end()] + block + src[m.end():]
-        open(path, 'w').write(src)
-        print('inserted lint block')
-    else:
-        print('compileSdk line not found, lint block NOT inserted')
-else:
-    print('lint block already present')
-PY
-
-          echo "--- compileSdk / lint ---"
-          grep -iE "compilesdk|checkReleaseBuilds" "$GRADLE_FILE"
-
-      - name: Patch AndroidManifest (USB host + USB_DEVICE_ATTACHED)
-        run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-
-          # 1) <uses-feature usb.host> перед <application>
-          if ! grep -q 'android.hardware.usb.host' "$MANIFEST"; then
-            sed -i 's|<application|<uses-feature android:name="android.hardware.usb.host" android:required="true"/>\n    <application|' "$MANIFEST"
+          # ---------- 2. app/build.gradle: compileSdk 36 (надёжно) ----------
+          APP_GRADLE=$(ls android/app/build.gradle 2>/dev/null | head -1)
+          if [ -n "$APP_GRADLE" ]; then
+            sed -i -E 's/compileSdk\s*=\s*flutter\.compileSdkVersion/compileSdk = 36/g' "$APP_GRADLE"
+            sed -i -E 's/compileSdkVersion\s+flutter\.compileSdkVersion/compileSdkVersion 36/g' "$APP_GRADLE"
+            sed -i -E 's/compileSdk\s*=\s*[0-9]+/compileSdk = 36/g' "$APP_GRADLE"
+            sed -i -E 's/compileSdkVersion\s+[0-9]+/compileSdkVersion 36/g' "$APP_GRADLE"
+            echo "--- app/build.gradle compileSdk ---"
+            grep -iE 'compilesdk' "$APP_GRADLE" || true
           fi
 
-          # 2) intent-filter + meta-data внутри <activity>
-          python3 - "$MANIFEST" <<'PY'
-import re, sys
-path = sys.argv[1]
-src = open(path).read()
-if 'USB_DEVICE_ATTACHED' in src:
-    print('USB_DEVICE_ATTACHED already present')
-    sys.exit(0)
+          # ---------- 3. root/build.gradle: subprojects override (best-effort для usb_serial) ----------
+          ROOT_GRADLE="android/build.gradle"
+          if [ -f "$ROOT_GRADLE" ] && ! grep -q 'compileSdkVersion 36' "$ROOT_GRADLE"; then
+            printf '\n\nsubprojects {\n    afterEvaluate { project ->\n        if (project.plugins.hasPlugin("com.android.application") || project.plugins.hasPlugin("com.android.library")) {\n            project.android {\n                compileSdkVersion 36\n            }\n        }\n    }\n}\n' >> "$ROOT_GRADLE"
+            echo "--- $ROOT_GRADLE tail ---"
+            tail -15 "$ROOT_GRADLE"
+          fi
 
-# Находим первый <activity ...> и его закрытие </intent-filter>,
-# добавляем usb-фильтр + meta-data сразу после.
-m = re.search(r'<activity\b[\s\S]*?</intent-filter>', src)
-if not m:
-    print('activity/intent-filter not found — пропуск')
-    sys.exit(0)
+          # ---------- 4. AndroidManifest: USB host + attach intent + meta-data ----------
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            if ! grep -q 'android.hardware.usb.host' "$MANIFEST"; then
+              sed -i 's|<application|<uses-feature android:name="android.hardware.usb.host" android:required="true"/>\n    <application|' "$MANIFEST"
+            fi
 
-usb_block = (
-    "\n            <intent-filter>\n"
-    "                <action android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\" />\n"
-    "            </intent-filter>\n"
-    "            <meta-data\n"
-    "                android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\"\n"
-    "                android:resource=\"@xml/device_filter\" />"
-)
-src = src[:m.end()] + usb_block + src[m.end():]
-open(path, 'w').write(src)
-print('activity patched with USB_DEVICE_ATTACHED')
-PY
+            if ! grep -q 'USB_DEVICE_ATTACHED' "$MANIFEST"; then
+              awk '
+                /<\/intent-filter>/ && !done {
+                  print
+                  print "            <intent-filter>"
+                  print "                <action android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\" />"
+                  print "            </intent-filter>"
+                  print "            <meta-data"
+                  print "                android:name=\"android.hardware.usb.action.USB_DEVICE_ATTACHED\""
+                  print "                android:resource=\"@xml/device_filter\" />"
+                  done = 1
+                  next
+                }
+                { print }
+              ' "$MANIFEST" > "$MANIFEST.tmp" && mv "$MANIFEST.tmp" "$MANIFEST"
+            fi
 
-          # 3) убрать legacy-плейсхолдер
-          sed -i 's|android:name="\${applicationName}"||' "$MANIFEST" || true
+            # убрать legacy flutter embedding v1 placeholder
+            sed -i 's|android:name="${applicationName}"||' "$MANIFEST" || true
 
-          echo "--- manifest head ---"
-          head -40 "$MANIFEST"
+            echo "--- manifest head ---"
+            head -40 "$MANIFEST"
+          fi
 
-      - name: Create res/xml/device_filter.xml
-        run: |
+          # ---------- 5. device_filter.xml (FTDI / CH34x / CP210x / PL2303) ----------
           XML_DIR="android/app/src/main/res/xml"
           mkdir -p "$XML_DIR"
           cat > "$XML_DIR/device_filter.xml" <<'XML'
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- FTDI (Enttec Open DMX, DMXKing, generic FT232) -->
-    <usb-device vendor-id="1027" />
-    <!-- WCH CH340 / CH341 -->
-    <usb-device vendor-id="6790" />
-    <!-- Silicon Labs CP210x -->
-    <usb-device vendor-id="4292" />
-    <!-- Prolific PL2303 -->
-    <usb-device vendor-id="1659" />
-</resources>
-XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <!-- FTDI: Enttec Open DMX, DMXKing, generic FT232 -->
+              <usb-device vendor-id="1027" />
+              <!-- WCH CH340/CH341 -->
+              <usb-device vendor-id="6790" />
+              <!-- Silicon Labs CP210x -->
+              <usb-device vendor-id="4292" />
+              <!-- Prolific PL2303 -->
+              <usb-device vendor-id="1659" />
+          </resources>
+          XML
           echo "--- device_filter.xml ---"
           cat "$XML_DIR/device_filter.xml"
 
@@ -140,24 +113,18 @@ XML
 
       - name: Test
         run: |
-          if [ -d test ]; then
+          if [ -d test ] && [ -n "$(ls -A test 2>/dev/null)" ]; then
             flutter test --no-pub
           else
             echo "no test/ — skip"
           fi
 
       - name: Build release APK
-        # Идём напрямую через gradlew, потому что:
-        #   * flutter build apk не принимает -x lintVitalAnalyzeRelease;
-        #   * lint блок уже отключён в gradle, но -x на всякий случай.
-        run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleRelease -x lintVitalAnalyzeRelease
+        run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v5
         with:
           name: app-release-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
