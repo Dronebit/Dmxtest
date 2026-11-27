@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
-import 'package:usb_serial/usb_serial.dart';
+import 'package:flutter_libserialport/flutter_libserialport.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,10 +25,10 @@ class _DmxHomePageState extends State<DmxHomePage> {
   static const int _channelCount = 512;
   static const int _columns = 32; // 32 x 16 = 512
 
-  // ---------- USB ----------
-  List<UsbDevice> _devices = [];
-  UsbDevice? _selected;
-  UsbPort? _port;
+  // ---------- Serial ----------
+  List<String> _ports = [];
+  String? _selectedPort;
+  SerialPort? _port;
   bool _connected = false;
   bool _running = false;
   Timer? _timer;
@@ -41,54 +41,61 @@ class _DmxHomePageState extends State<DmxHomePage> {
   @override
   void initState() {
     super.initState();
-    _refreshDevices();
+    _refreshPorts();
   }
 
-  Future<void> _refreshDevices() async {
+  void _refreshPorts() {
     try {
-      final list = await UsbSerial.listDevices();
+      final ports = SerialPort.availablePorts;
       if (!mounted) return;
       setState(() {
-        _devices = list;
-        if (_selected != null && !list.contains(_selected)) _selected = null;
-        _selected ??= list.isNotEmpty ? list.first : null;
+        _ports = ports;
+        if (_selectedPort != null && !ports.contains(_selectedPort)) {
+          _selectedPort = null;
+        }
+        _selectedPort ??= ports.isNotEmpty ? ports.first : null;
       });
-      _addLog('Devices: ${list.length}');
+      _addLog('Ports: ${ports.length}');
     } catch (e) {
-      _addLog('listDevices: $e');
+      _addLog('listPorts: $e');
     }
   }
 
   Future<void> _connect() async {
-    final dev = _selected;
-    if (dev == null) return;
+    final name = _selectedPort;
+    if (name == null) return;
     try {
-      final port = await dev.create();
-      if (port == null) return _addLog('create() = null');
-      if (!await port.open()) return _addLog('open() failed');
+      final port = SerialPort(name);
+      if (!port.openReadWrite()) {
+        _addLog('openReadWrite failed: ${SerialPort.lastError}');
+        port.dispose();
+        return;
+      }
 
-      // DMX: 250000 baud, 8 data, 2 stop, no parity
-      await port.setPortParameters(
-        250000,
-        UsbPort.DATABITS_8,
-        UsbPort.STOPBITS_2,
-        UsbPort.PARITY_NONE,
-      );
+      // DMX: 250000 baud, 8 data bits, 2 stop bits, no parity, no flow control
+      final config = SerialPortConfig()
+        ..baudRate = 250000
+        ..bits = 8
+        ..stopBits = 2
+        ..parity = SerialPortParity.none
+        ..setFlowControl(SerialPortFlowControl.none);
+      port.config = config;
 
       setState(() {
         _port = port;
         _connected = true;
       });
-      _addLog('OK: ${dev.deviceName ?? "device"} (id=${dev.deviceId})');
+      _addLog('OK: $name');
     } catch (e) {
       _addLog('connect: $e');
     }
   }
 
-  Future<void> _disconnect() async {
+  void _disconnect() {
     _stopLoop();
     try {
-      await _port?.close();
+      _port?.close();
+      _port?.dispose();
     } catch (_) {}
     if (!mounted) return;
     setState(() {
@@ -112,10 +119,11 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final port = _port;
     if (port == null) return;
     try {
-      // Примечание: usb_serial не поддерживает setBreak.
+      // Примечание: libserialport не умеет явный setBreak.
       // Большинство FTDI-адаптеров (Enttec Open DMX, DMXKing) вставляют
       // break/MAB на уровне драйвера при 250000 8N2 — этого достаточно.
-      await port.write(_buildFrame());
+      final frame = _buildFrame();
+      port.write(frame, timeout: 1000);
     } catch (e) {
       _addLog('send: $e');
     }
@@ -159,7 +167,10 @@ class _DmxHomePageState extends State<DmxHomePage> {
   @override
   void dispose() {
     _stopLoop();
-    _port?.close();
+    try {
+      _port?.close();
+      _port?.dispose();
+    } catch (_) {}
     super.dispose();
   }
 
@@ -185,27 +196,24 @@ class _DmxHomePageState extends State<DmxHomePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // -------- USB select --------
+            // -------- Port select --------
             Row(children: [
               Expanded(
-                child: DropdownButton<UsbDevice>(
-                  value: _selected,
+                child: DropdownButton<String>(
+                  value: _selectedPort,
                   isExpanded: true,
-                  hint: const Text('USB device'),
-                  items: _devices
-                      .map((d) => DropdownMenuItem(
-                            value: d,
-                            child: Text(
-                              '${d.deviceName ?? "device"} (id=${d.deviceId})',
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                  hint: const Text('Serial port'),
+                  items: _ports
+                      .map((p) => DropdownMenuItem(
+                            value: p,
+                            child: Text(p, overflow: TextOverflow.ellipsis),
                           ))
                       .toList(),
-                  onChanged: (d) => setState(() => _selected = d),
+                  onChanged: (p) => setState(() => _selectedPort = p),
                 ),
               ),
               IconButton(
-                onPressed: _refreshDevices,
+                onPressed: _refreshPorts,
                 icon: const Icon(Icons.refresh),
               ),
             ]),
