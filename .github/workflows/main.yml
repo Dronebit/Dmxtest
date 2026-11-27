@@ -36,7 +36,12 @@ jobs:
             flutter create . --project-name "$PROJECT_NAME" --platforms=android
           fi
 
-          # ---------- 2. app/build.gradle: compileSdk 36 (надёжно) ----------
+          # ---------- 1b. Удалить сломанный дефолтный тест ----------
+          # flutter create генерирует test/widget_test.dart, который ссылается
+          # на несуществующий MyApp и на package:material_ui
+          rm -rf test
+
+          # ---------- 2. app/build.gradle: compileSdk 36 ----------
           APP_GRADLE=$(ls android/app/build.gradle 2>/dev/null | head -1)
           if [ -n "$APP_GRADLE" ]; then
             sed -i -E 's/compileSdk\s*=\s*flutter\.compileSdkVersion/compileSdk = 36/g' "$APP_GRADLE"
@@ -47,7 +52,7 @@ jobs:
             grep -iE 'compilesdk' "$APP_GRADLE" || true
           fi
 
-          # ---------- 3. root/build.gradle: subprojects override (best-effort для usb_serial) ----------
+          # ---------- 3. root/build.gradle: subprojects override (best-effort) ----------
           ROOT_GRADLE="android/build.gradle"
           if [ -f "$ROOT_GRADLE" ] && ! grep -q 'compileSdkVersion 36' "$ROOT_GRADLE"; then
             printf '\n\nsubprojects {\n    afterEvaluate { project ->\n        if (project.plugins.hasPlugin("com.android.application") || project.plugins.hasPlugin("com.android.library")) {\n            project.android {\n                compileSdkVersion 36\n            }\n        }\n    }\n}\n' >> "$ROOT_GRADLE"
@@ -55,7 +60,7 @@ jobs:
             tail -15 "$ROOT_GRADLE"
           fi
 
-          # ---------- 4. AndroidManifest: USB host + attach intent + meta-data ----------
+          # ---------- 4. AndroidManifest: USB host + attach intent ----------
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ]; then
             if ! grep -q 'android.hardware.usb.host' "$MANIFEST"; then
@@ -79,26 +84,20 @@ jobs:
               ' "$MANIFEST" > "$MANIFEST.tmp" && mv "$MANIFEST.tmp" "$MANIFEST"
             fi
 
-            # убрать legacy flutter embedding v1 placeholder
             sed -i 's|android:name="${applicationName}"||' "$MANIFEST" || true
-
             echo "--- manifest head ---"
             head -40 "$MANIFEST"
           fi
 
-          # ---------- 5. device_filter.xml (FTDI / CH34x / CP210x / PL2303) ----------
+          # ---------- 5. device_filter.xml ----------
           XML_DIR="android/app/src/main/res/xml"
           mkdir -p "$XML_DIR"
           cat > "$XML_DIR/device_filter.xml" <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <!-- FTDI: Enttec Open DMX, DMXKing, generic FT232 -->
               <usb-device vendor-id="1027" />
-              <!-- WCH CH340/CH341 -->
               <usb-device vendor-id="6790" />
-              <!-- Silicon Labs CP210x -->
               <usb-device vendor-id="4292" />
-              <!-- Prolific PL2303 -->
               <usb-device vendor-id="1659" />
           </resources>
           XML
