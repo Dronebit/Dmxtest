@@ -105,6 +105,7 @@ jobs:
           cat > "$XML_DIR/device_filter.xml" <<'XML'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
+          <usb-device vendor-id="25156" product-id="1329" />
               <usb-device vendor-id="1027" />
               <usb-device vendor-id="6790" />
               <usb-device vendor-id="4292" />
