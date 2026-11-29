@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:usb_serial_next/usb_serial_next.dart';
@@ -15,6 +16,19 @@ class DmxTestApp extends StatelessWidget {
       MaterialApp(title: 'DMX Test', home: const DmxHomePage());
 }
 
+enum TestMode {
+  off('Off'),
+  syncFade('Sync fade'),
+  phase('Phase 120°'),
+  chase('Chase'),
+  rgb('RGB cycle'),
+  random('Random'),
+  step('Step');
+
+  final String label;
+  const TestMode(this.label);
+}
+
 class DmxHomePage extends StatefulWidget {
   const DmxHomePage({super.key});
   @override
@@ -24,20 +38,39 @@ class DmxHomePage extends StatefulWidget {
 class _DmxHomePageState extends State<DmxHomePage> {
   static const int _channelCount = 512;
   static const int _columns = 32;
+  static const int _sendHz = 35;
 
   // ---------- USB ----------
-  final UsbSerial _usb = UsbSerial.instance; // ← экземпляр, а не static-вызовы
+  final UsbSerial _usb = UsbSerial.instance;
   List<UsbDevice> _devices = [];
   UsbDevice? _selected;
   UsbSerialPort? _port;
   bool _connected = false;
   bool _running = false;
   Timer? _timer;
+  bool _sending = false;
+  int _skipped = 0;
   final List<String> _log = [];
 
-  // ---------- DMX ----------
+  // ---------- DMX base (mask + level) ----------
   final List<bool> _channels = List<bool>.filled(_channelCount, false);
   int _level = 128;
+
+  // ---------- 3-channel test ----------
+  TestMode _testMode = TestMode.off;
+  int _chA = 1, _chB = 2, _chC = 3;
+  double _testSpeed = 0.5; // Hz
+  int _testMin = 0, _testMax = 255;
+  DateTime _testStart = DateTime.now();
+
+  late final TextEditingController _ctrlA = TextEditingController(text: '$_chA');
+  late final TextEditingController _ctrlB = TextEditingController(text: '$_chB');
+  late final TextEditingController _ctrlC = TextEditingController(text: '$_chC');
+
+  // ---------- metrics ----------
+  int _fps = 0;
+  int _fpsWindowFrames = 0;
+  DateTime _fpsWindowStart = DateTime.now();
 
   @override
   void initState() {
@@ -45,9 +78,11 @@ class _DmxHomePageState extends State<DmxHomePage> {
     _refreshDevices();
   }
 
+  // ================== USB ==================
+
   Future<void> _refreshDevices() async {
     try {
-      final list = await _usb.listDevices(); // ← через экземпляр
+      final list = await _usb.listDevices();
       if (!mounted) return;
       setState(() {
         _devices = list;
@@ -64,7 +99,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final dev = _selected;
     if (dev == null) return;
     try {
-      final port = await _usb.open( // ← через экземпляр
+      final port = await _usb.open(
         dev,
         config: const SerialConfig(
           baudRate: 250000,
@@ -78,6 +113,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
         _connected = true;
       });
       _addLog('OK: ${dev.vendorId}:${dev.productId}');
+      _startLoop(); // авто-старт потока
     } catch (e) {
       _addLog('connect: $e');
     }
@@ -85,6 +121,14 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   Future<void> _disconnect() async {
     _stopLoop();
+    // Отправим нулевой кадр, чтобы приборы погасли
+    try {
+      setState(() {
+        for (int i = 0; i < _channelCount; i++) _channels[i] = false;
+        _testMode = TestMode.off;
+      });
+      await _sendFrame();
+    } catch (_) {}
     try {
       await _port?.close();
     } catch (_) {}
@@ -96,25 +140,134 @@ class _DmxHomePageState extends State<DmxHomePage> {
     _addLog('Disconnected');
   }
 
-  Uint8List _buildFrame() {
-    final f = Uint8List(_channelCount + 1);
-    f[0] = 0x00;
-    final v = _level.clamp(0, 255);
+  // ================== Сборка кадра ==================
+
+  Uint8List _buildFrame(DateTime now) {
+    final f = Uint8List(_channelCount);
+    final base = _level.clamp(0, 255);
+
+    // Базовый слой: маска + уровень
     for (int i = 0; i < _channelCount; i++) {
-      f[i + 1] = _channels[i] ? v : 0;
+      f[i] = _channels[i] ? base : 0;
+    }
+
+    // Слой теста перекрывает
+    if (_testMode != TestMode.off) {
+      final t = now.difference(_testStart).inMicroseconds / 1e6;
+      final (va, vb, vc) = _computeTest(t);
+      final a = _chA - 1, b = _chB - 1, c = _chC - 1;
+      if (a >= 0 && a < _channelCount) f[a] = va;
+      if (b >= 0 && b < _channelCount) f[b] = vb;
+      if (c >= 0 && c < _channelCount) f[c] = vc;
     }
     return f;
   }
 
+  (int, int, int) _computeTest(double t) {
+    final lo = _testMin.clamp(0, 255);
+    final hi = _testMax.clamp(0, 255);
+    final range = hi - lo;
+    final speed = _testSpeed <= 0 ? 0.01 : _testSpeed;
+
+    int fromUnit(double u) {
+      u = u.clamp(0.0, 1.0);
+      return (lo + u * range).round().clamp(0, 255);
+    }
+
+    switch (_testMode) {
+      case TestMode.off:
+        return (0, 0, 0);
+
+      case TestMode.syncFade:
+        final p = (t * speed) % 2.0;
+        final u = p <= 1 ? p : 2 - p;
+        final v = fromUnit(u);
+        return (v, v, v);
+
+      case TestMode.phase:
+        final p = 2 * math.pi * t * speed;
+        return (
+          fromUnit((math.sin(p) + 1) / 2),
+          fromUnit((math.sin(p - 2 * math.pi / 3) + 1) / 2),
+          fromUnit((math.sin(p + 2 * math.pi / 3) + 1) / 2),
+        );
+
+      case TestMode.chase:
+        double pulse(double x) {
+          x = x % 3.0;
+          if (x < 0) x += 3;
+          if (x <= 1) return x;
+          if (x <= 2) return 2 - x;
+          return 0;
+        }
+
+        final p = (t * speed) % 3.0;
+        return (
+          fromUnit(pulse(p + 1)),
+          fromUnit(pulse(p)),
+          fromUnit(pulse(p - 1)),
+        );
+
+      case TestMode.rgb:
+        final hue = (t * speed) % 1.0;
+        final (r, g, b) = _hsvToRgb(hue, 1, 1);
+        return (fromUnit(r), fromUnit(g), fromUnit(b));
+
+      case TestMode.random:
+        final tick = (t * speed * 4).floor();
+        return (
+          lo + (_hash(tick * 3 + 1) * range).round(),
+          lo + (_hash(tick * 3 + 2) * range).round(),
+          lo + (_hash(tick * 3 + 3) * range).round(),
+        );
+
+      case TestMode.step:
+        const steps = [0.0, 0.25, 0.5, 0.75, 1.0];
+        final tick = (t * speed * 2).floor();
+        final v = fromUnit(steps[tick % steps.length]);
+        return (v, v, v);
+    }
+  }
+
+  double _hash(int seed) {
+    final x = math.sin(seed * 12.9898) * 43758.5453;
+    return x - x.floorToDouble();
+  }
+
+  (double, double, double) _hsvToRgb(double h, double s, double v) {
+    final i = (h * 6).floor();
+    final f = h * 6 - i;
+    final p = v * (1 - s);
+    final q = v * (1 - f * s);
+    final t = v * (1 - (1 - f) * s);
+    switch (i % 6) {
+      case 0: return (v, t, p);
+      case 1: return (q, v, p);
+      case 2: return (p, v, t);
+      case 3: return (p, q, v);
+      case 4: return (t, p, v);
+      default: return (v, p, q);
+    }
+  }
+
+  // ================== Отправка ==================
+
   Future<void> _sendFrame() async {
     final port = _port;
     if (port == null) return;
+
+    final frame = _buildFrame(DateTime.now());
+    final packet = Uint8List(frame.length + 1);
+    packet[0] = 0x00; // start code
+    packet.setRange(1, packet.length, frame);
+
     try {
       await port.setBreak(true);
       await Future.delayed(const Duration(microseconds: 120));
       await port.setBreak(false);
       await Future.delayed(const Duration(microseconds: 12));
-      await port.write(_buildFrame());
+      await port.write(packet);
+      _fpsWindowFrames++;
     } catch (e) {
       _addLog('send: $e');
     }
@@ -123,10 +276,17 @@ class _DmxHomePageState extends State<DmxHomePage> {
   void _startLoop() {
     if (!_connected) return;
     _stopLoop();
-    setState(() => _running = true);
-    _sendFrame();
+    setState(() {
+      _running = true;
+      _testStart = DateTime.now();
+      _fpsWindowStart = DateTime.now();
+      _fpsWindowFrames = 0;
+    });
+    _tick();
     _timer = Timer.periodic(
-        const Duration(milliseconds: 33), (_) => _sendFrame());
+      Duration(microseconds: (1e6 / _sendHz).round()),
+      (_) => _tick(),
+    );
   }
 
   void _stopLoop() {
@@ -134,6 +294,28 @@ class _DmxHomePageState extends State<DmxHomePage> {
     _timer = null;
     if (mounted) setState(() => _running = false);
   }
+
+  Future<void> _tick() async {
+    if (_sending) {
+      _skipped++;
+      return;
+    }
+    _sending = true;
+    try {
+      await _sendFrame();
+    } finally {
+      _sending = false;
+    }
+    final now = DateTime.now();
+    if (now.difference(_fpsWindowStart) >= const Duration(seconds: 1)) {
+      _fps = _fpsWindowFrames;
+      _fpsWindowFrames = 0;
+      _fpsWindowStart = now;
+      if (mounted) setState(() {});
+    }
+  }
+
+  // ================== Правки ==================
 
   void _setChannel(int idx, bool v) {
     if (idx < 0 || idx >= _channelCount) return;
@@ -149,6 +331,21 @@ class _DmxHomePageState extends State<DmxHomePage> {
     });
   }
 
+  void _blackout() {
+    setState(() {
+      for (int i = 0; i < _channelCount; i++) _channels[i] = false;
+      _testMode = TestMode.off;
+    });
+  }
+
+  void _setTestMode(TestMode m) {
+    setState(() {
+      _testMode = m;
+      _testStart = DateTime.now();
+    });
+    if (m != TestMode.off && _connected && !_running) _startLoop();
+  }
+
   void _addLog(String s) {
     if (!mounted) return;
     setState(() => _log.insert(0, s));
@@ -159,10 +356,15 @@ class _DmxHomePageState extends State<DmxHomePage> {
   void dispose() {
     _stopLoop();
     _port?.close();
+    _ctrlA.dispose();
+    _ctrlB.dispose();
+    _ctrlC.dispose();
     super.dispose();
   }
 
   int get _activeCount => _channels.where((c) => c).length;
+
+  // ================== UI ==================
 
   @override
   Widget build(BuildContext context) {
@@ -173,8 +375,10 @@ class _DmxHomePageState extends State<DmxHomePage> {
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: Center(
-              child: Text('$_activeCount / $_channelCount',
-                  style: const TextStyle(fontSize: 14)),
+              child: Text(
+                '${_fps}fps  $_activeCount/$_channelCount',
+                style: const TextStyle(fontSize: 12),
+              ),
             ),
           ),
         ],
@@ -184,67 +388,13 @@ class _DmxHomePageState extends State<DmxHomePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(children: [
-              Expanded(
-                child: DropdownButton<UsbDevice>(
-                  value: _selected,
-                  isExpanded: true,
-                  hint: const Text('USB device'),
-                  items: _devices
-                      .map((d) => DropdownMenuItem(
-                            value: d,
-                            child: Text(
-                              'VID:${d.vendorId} PID:${d.productId}',
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ))
-                      .toList(),
-                  onChanged: (d) => setState(() => _selected = d),
-                ),
-              ),
-              IconButton(
-                onPressed: _refreshDevices,
-                icon: const Icon(Icons.refresh),
-              ),
-            ]),
-            Wrap(spacing: 8, runSpacing: 8, children: [
-              ElevatedButton(
-                onPressed: _connected ? _disconnect : _connect,
-                child: Text(_connected ? 'Disconnect' : 'Connect'),
-              ),
-              ElevatedButton(
-                onPressed:
-                    _connected ? (_running ? _stopLoop : _startLoop) : null,
-                child: Text(_running ? 'Stop' : 'Start 30Hz'),
-              ),
-              ElevatedButton(
-                onPressed: _connected ? _sendFrame : null,
-                child: const Text('Send once'),
-              ),
-              ElevatedButton(
-                onPressed: () => _setAll(true),
-                child: const Text('All ON'),
-              ),
-              ElevatedButton(
-                onPressed: () => _setAll(false),
-                child: const Text('All OFF'),
-              ),
-            ]),
+            _buildUsbRow(),
             const SizedBox(height: 6),
-            Text('Level = $_level (${(_level / 255 * 100).round()}%)',
-                style: const TextStyle(fontSize: 13)),
-            Slider(
-              value: _level.toDouble(),
-              min: 0,
-              max: 255,
-              divisions: 255,
-              label: _level.toString(),
-              onChanged: (v) => setState(() => _level = v.round()),
-            ),
-            Text(
-              'Зажми палец и веди по сетке — каналы будут включаться/выключаться',
-              style: TextStyle(fontSize: 11, color: Colors.grey[600]),
-            ),
+            _buildButtons(),
+            const SizedBox(height: 4),
+            _buildLevelRow(),
+            const SizedBox(height: 4),
+            _buildTestPanel(),
             const SizedBox(height: 6),
             Expanded(
               child: DmxChannelGrid(
@@ -256,25 +406,218 @@ class _DmxHomePageState extends State<DmxHomePage> {
               ),
             ),
             const SizedBox(height: 6),
-            SizedBox(
-              height: 70,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: Colors.black12,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                padding: const EdgeInsets.all(4),
-                child: ListView.builder(
-                  itemCount: _log.length,
-                  itemBuilder: (_, i) => Text(
-                    _log[i],
-                    style: const TextStyle(
-                        fontFamily: 'monospace', fontSize: 10),
-                  ),
+            _buildLog(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUsbRow() {
+    return Row(children: [
+      Expanded(
+        child: DropdownButton<UsbDevice>(
+          value: _selected,
+          isExpanded: true,
+          hint: const Text('USB device'),
+          items: _devices
+              .map((d) => DropdownMenuItem(
+                    value: d,
+                    child: Text(
+                      'VID:${d.vendorId} PID:${d.productId}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ))
+              .toList(),
+          onChanged: (d) => setState(() => _selected = d),
+        ),
+      ),
+      IconButton(
+        onPressed: _refreshDevices,
+        icon: const Icon(Icons.refresh),
+      ),
+    ]);
+  }
+
+  Widget _buildButtons() {
+    return Wrap(spacing: 8, runSpacing: 8, children: [
+      ElevatedButton(
+        onPressed: _connected ? _disconnect : _connect,
+        child: Text(_connected ? 'Disconnect' : 'Connect'),
+      ),
+      ElevatedButton(
+        onPressed: _connected ? (_running ? _stopLoop : _startLoop) : null,
+        child: Text(_running ? 'Stop' : 'Start $_sendHz Hz'),
+      ),
+      ElevatedButton(
+        onPressed: _connected ? _sendFrame : null,
+        child: const Text('Send once'),
+      ),
+      ElevatedButton(
+        onPressed: () => _setAll(true),
+        child: const Text('All ON'),
+      ),
+      ElevatedButton(
+        onPressed: () => _setAll(false),
+        child: const Text('All OFF'),
+      ),
+      ElevatedButton(
+        onPressed: _connected ? _blackout : null,
+        child: const Text('Blackout'),
+      ),
+    ]);
+  }
+
+  Widget _buildLevelRow() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Level = $_level (${(_level / 255 * 100).round()}%)'
+          '${_running ? "  •  stream ${_sendHz}Hz, skipped=$_skipped" : "  •  stream OFF"}',
+          style: const TextStyle(fontSize: 12),
+        ),
+        Slider(
+          value: _level.toDouble(),
+          min: 0,
+          max: 255,
+          divisions: 255,
+          label: _level.toString(),
+          // onChange меняет только стейт, шлёт его поток 35 Гц
+          onChanged: (v) => setState(() => _level = v.round()),
+          // onChangeEnd — один принудительный кадр, если поток выключен
+          onChangeEnd: (v) {
+            setState(() => _level = v.round());
+            if (_connected && !_running) _sendFrame();
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTestPanel() {
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(children: [
+              const Text('Test 3CH:',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButton<TestMode>(
+                  value: _testMode,
+                  isDense: true,
+                  isExpanded: true,
+                  underline: const SizedBox.shrink(),
+                  items: TestMode.values
+                      .map((m) => DropdownMenuItem(
+                            value: m,
+                            child: Text(m.label,
+                                style: const TextStyle(fontSize: 12)),
+                          ))
+                      .toList(),
+                  onChanged: (m) => m == null ? null : _setTestMode(m),
                 ),
               ),
-            ),
+            ]),
+            if (_testMode != TestMode.off) ...[
+              const SizedBox(height: 4),
+              Row(children: [
+                _channelField(_ctrlA, (v) => setState(() => _chA = v)),
+                const SizedBox(width: 6),
+                _channelField(_ctrlB, (v) => setState(() => _chB = v)),
+                const SizedBox(width: 6),
+                _channelField(_ctrlC, (v) => setState(() => _chC = v)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Slider(
+                    value: _testSpeed,
+                    min: 0.05,
+                    max: 5.0,
+                    onChanged: (v) => setState(() => _testSpeed = v),
+                  ),
+                ),
+                Text('${_testSpeed.toStringAsFixed(2)}Hz',
+                    style: const TextStyle(fontSize: 10)),
+              ]),
+              Row(children: [
+                const SizedBox(width: 8),
+                const Text('min', style: TextStyle(fontSize: 11)),
+                Expanded(
+                  child: Slider(
+                    value: _testMin.toDouble(),
+                    min: 0,
+                    max: 255,
+                    onChanged: (v) => setState(() => _testMin = v.round()),
+                  ),
+                ),
+                Text('$_testMin', style: const TextStyle(fontSize: 10)),
+                const SizedBox(width: 8),
+                const Text('max', style: TextStyle(fontSize: 11)),
+                Expanded(
+                  child: Slider(
+                    value: _testMax.toDouble(),
+                    min: 0,
+                    max: 255,
+                    onChanged: (v) => setState(() => _testMax = v.round()),
+                  ),
+                ),
+                Text('$_testMax', style: const TextStyle(fontSize: 10)),
+                const SizedBox(width: 8),
+              ]),
+            ],
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _channelField(TextEditingController ctrl, ValueChanged<int> onChange) {
+    return SizedBox(
+      width: 60,
+      child: TextField(
+        controller: ctrl,
+        keyboardType: TextInputType.number,
+        style: const TextStyle(fontSize: 12),
+        decoration: const InputDecoration(
+          isDense: true,
+          contentPadding: EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+          border: OutlineInputBorder(),
+          hintText: 'ch',
+        ),
+        onChanged: (s) {
+          final v = int.tryParse(s);
+          if (v != null && v >= 1 && v <= 512) onChange(v);
+        },
+        onSubmitted: (s) {
+          final v = int.tryParse(s)?.clamp(1, 512) ?? 1;
+          ctrl.text = '$v';
+          onChange(v);
+        },
+      ),
+    );
+  }
+
+  Widget _buildLog() {
+    return SizedBox(
+      height: 60,
+      child: Container(
+        decoration: BoxDecoration(
+          color: Colors.black12,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        padding: const EdgeInsets.all(4),
+        child: ListView.builder(
+          itemCount: _log.length,
+          itemBuilder: (_, i) => Text(
+            _log[i],
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 10),
+          ),
         ),
       ),
     );
@@ -282,7 +625,7 @@ class _DmxHomePageState extends State<DmxHomePage> {
 }
 
 // ================================================================
-// 512-channel grid
+// Сетка 512 каналов
 // ================================================================
 
 class DmxChannelGrid extends StatelessWidget {
@@ -423,10 +766,7 @@ class _PaintableGridState extends State<_PaintableGrid> {
       onPointerUp: (_) => _end(),
       onPointerCancel: (_) => _end(),
       child: ClipRect(
-        child: CustomPaint(
-          painter: widget.painter,
-          size: Size.infinite,
-        ),
+        child: CustomPaint(painter: widget.painter, size: Size.infinite),
       ),
     );
   }
