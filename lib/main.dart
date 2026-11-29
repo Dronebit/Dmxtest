@@ -29,6 +29,60 @@ enum TestMode {
   const TestMode(this.label);
 }
 
+// ================================================================
+// Абстракция порта: реальный USB + демо
+// ================================================================
+
+abstract class DmxPort {
+  Future<void> setBreak(bool on);
+  Future<void> write(Uint8List data);
+  Future<void> close();
+}
+
+class _RealPort implements DmxPort {
+  final UsbSerialPort _p;
+  _RealPort(this._p);
+  @override
+  Future<void> setBreak(bool on) => _p.setBreak(on);
+  @override
+  Future<void> write(Uint8List d) => _p.write(d);
+  @override
+  Future<void> close() => _p.close();
+}
+
+class _DemoPort implements DmxPort {
+  int frames = 0;
+  int bytes = 0;
+  Uint8List? lastFrame;
+
+  @override
+  Future<void> setBreak(bool on) async {}
+
+  @override
+  Future<void> write(Uint8List d) async {
+    // Имитация времени отправки, чтобы FPS/скипы вели себя правдоподобно
+    await Future<void>.delayed(const Duration(microseconds: 500));
+    frames++;
+    bytes += d.length;
+    lastFrame = d;
+  }
+
+  @override
+  Future<void> close() async {}
+}
+
+// ================================================================
+// Элемент списка устройств: демо или реальный
+// ================================================================
+
+class DeviceItem {
+  final String label;
+  final UsbDevice? device; // null => демо
+  const DeviceItem(this.label, this.device);
+}
+
+// ================================================================
+
 class DmxHomePage extends StatefulWidget {
   const DmxHomePage({super.key});
   @override
@@ -42,9 +96,9 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   // ---------- USB ----------
   final UsbSerial _usb = UsbSerial.instance;
-  List<UsbDevice> _devices = [];
-  UsbDevice? _selected;
-  UsbSerialPort? _port;
+  List<DeviceItem> _devices = const [DeviceItem('🔌 Demo adapter', null)];
+  DeviceItem? _selected;
+  DmxPort? _port;
   bool _connected = false;
   bool _running = false;
   Timer? _timer;
@@ -72,44 +126,71 @@ class _DmxHomePageState extends State<DmxHomePage> {
   @override
   void initState() {
     super.initState();
+    _selected = _devices.first; // демо по умолчанию
     _refreshDevices();
   }
 
   // ================== USB ==================
 
   Future<void> _refreshDevices() async {
+    List<DeviceItem> items = const [DeviceItem('🔌 Demo adapter', null)];
     try {
-      final list = await _usb.listDevices();
-      if (!mounted) return;
-      setState(() {
-        _devices = list;
-        if (_selected != null && !list.contains(_selected)) _selected = null;
-        _selected ??= list.isNotEmpty ? list.first : null;
-      });
-      _addLog('Devices: ${list.length}');
+      final real = await _usb.listDevices();
+      items = [
+        const DeviceItem('🔌 Demo adapter', null),
+        ...real.map((d) => DeviceItem(
+              'VID:${d.vendorId} PID:${d.productId}',
+              d,
+            )),
+      ];
+      _addLog('Devices: ${real.length} (+ demo)');
     } catch (e) {
-      _addLog('listDevices: $e');
+      _addLog('listDevices: $e (demo only)');
     }
+    if (!mounted) return;
+    setState(() {
+      _devices = items;
+      final prev = _selected;
+      _selected = items.firstWhere(
+        (it) {
+          if (prev == null) return it.device == null;
+          if (prev.device == null) return it.device == null;
+          return it.device?.vendorId == prev.device?.vendorId &&
+              it.device?.productId == prev.device?.productId;
+        },
+        orElse: () => items.first,
+      );
+    });
   }
 
   Future<void> _connect() async {
-    final dev = _selected;
-    if (dev == null) return;
+    final item = _selected;
+    if (item == null) return;
     try {
-      final port = await _usb.open(
-        dev,
-        config: const SerialConfig(
-          baudRate: 250000,
-          dataBits: 8,
-          stopBits: StopBits.two,
-          parity: Parity.none,
-        ),
-      );
-      setState(() {
-        _port = port;
-        _connected = true;
-      });
-      _addLog('OK: ${dev.vendorId}:${dev.productId}');
+      if (item.device == null) {
+        // Демо-адаптер
+        final demo = _DemoPort();
+        setState(() {
+          _port = demo;
+          _connected = true;
+        });
+        _addLog('Demo adapter connected (virtual)');
+      } else {
+        final real = await _usb.open(
+          item.device!,
+          config: const SerialConfig(
+            baudRate: 250000,
+            dataBits: 8,
+            stopBits: StopBits.two,
+            parity: Parity.none,
+          ),
+        );
+        setState(() {
+          _port = _RealPort(real);
+          _connected = true;
+        });
+        _addLog('OK: ${item.device!.vendorId}:${item.device!.productId}');
+      }
       _startLoop();
     } catch (e) {
       _addLog('connect: $e');
@@ -142,14 +223,13 @@ class _DmxHomePageState extends State<DmxHomePage> {
     final f = Uint8List(_channelCount);
     final base = _level.clamp(0, 255);
 
-    // Базовый слой (маска + уровень) — виден, пока тест выключен.
     for (int i = 0; i < _channelCount; i++) {
       f[i] = _channels[i] ? base : 0;
     }
 
     if (_testMode == TestMode.off) return f;
 
-    // Тест-слой: весь юниверс заливается RGB RGB RGB …
+    // RGB RGB RGB … по всем 512 каналам
     final vals = [va, vb, vc];
     for (int i = 0; i < _channelCount; i++) {
       f[i] = vals[i % 3];
@@ -400,15 +480,14 @@ class _DmxHomePageState extends State<DmxHomePage> {
   Widget _buildUsbRow() {
     return Row(children: [
       Expanded(
-        child: DropdownButton<UsbDevice>(
+        child: DropdownButton<DeviceItem>(
           value: _selected,
           isExpanded: true,
           hint: const Text('USB device'),
           items: _devices
               .map((d) => DropdownMenuItem(
                     value: d,
-                    child: Text('VID:${d.vendorId} PID:${d.productId}',
-                        overflow: TextOverflow.ellipsis),
+                    child: Text(d.label, overflow: TextOverflow.ellipsis),
                   ))
               .toList(),
           onChanged: (d) => setState(() => _selected = d),
