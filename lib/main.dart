@@ -29,13 +29,6 @@ enum TestMode {
   const TestMode(this.label);
 }
 
-enum TestTarget {
-  zones('3 zones'),
-  fixture('1 fixture');
-  final String label;
-  const TestTarget(this.label);
-}
-
 class DmxHomePage extends StatefulWidget {
   const DmxHomePage({super.key});
   @override
@@ -65,27 +58,11 @@ class _DmxHomePageState extends State<DmxHomePage> {
 
   // ---------- тест ----------
   TestMode _testMode = TestMode.off;
-  TestTarget _testTarget = TestTarget.zones;
-
-  // Зоны (значения 1-based включительно)
-  int _zoneSplit1 = 171; // A: 1..split1
-  int _zoneSplit2 = 342; // B: split1+1..split2; C: split2+1..512
-
-  // Один прибор
-  int _fixtureStart = 1;      // адрес 1..512
-  int _fixtureChannels = 3;   // 1..32
-
   double _testSpeed = 0.5;
   int _testMin = 0;
   int _testMax = 255;
   DateTime _testStart = DateTime.now();
 
-  late final TextEditingController _ctrlStart =
-      TextEditingController(text: '$_fixtureStart');
-  late final TextEditingController _ctrlCount =
-      TextEditingController(text: '$_fixtureChannels');
-
-  // Живые значения (обновляются из потока отправки)
   final ValueNotifier<(int, int, int)> _liveValues = ValueNotifier((0, 0, 0));
 
   int _fps = 0;
@@ -164,26 +141,18 @@ class _DmxHomePageState extends State<DmxHomePage> {
   Uint8List _buildFrame(int va, int vb, int vc) {
     final f = Uint8List(_channelCount);
     final base = _level.clamp(0, 255);
+
+    // Базовый слой (маска + уровень) — виден, пока тест выключен.
     for (int i = 0; i < _channelCount; i++) {
       f[i] = _channels[i] ? base : 0;
     }
+
     if (_testMode == TestMode.off) return f;
 
-    if (_testTarget == TestTarget.zones) {
-      final s1 = _zoneSplit1.clamp(0, _channelCount);
-      final s2 = _zoneSplit2.clamp(0, _channelCount);
-      for (int i = 0; i < s1; i++) f[i] = va;
-      for (int i = s1; i < s2; i++) f[i] = vb;
-      for (int i = s2; i < _channelCount; i++) f[i] = vc;
-    } else {
-      final start = (_fixtureStart - 1).clamp(0, _channelCount);
-      final count = _fixtureChannels.clamp(1, _channelCount);
-      final vals = [va, vb, vc];
-      for (int i = 0; i < count; i++) {
-        final idx = start + i;
-        if (idx >= _channelCount) break;
-        f[idx] = vals[i % 3];
-      }
+    // Тест-слой: весь юниверс заливается RGB RGB RGB …
+    final vals = [va, vb, vc];
+    for (int i = 0; i < _channelCount; i++) {
+      f[i] = vals[i % 3];
     }
     return f;
   }
@@ -363,16 +332,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
     if (m != TestMode.off && _connected && !_running) _startLoop();
   }
 
-  void _setZoneSplit(int which, int value) {
-    setState(() {
-      if (which == 1) {
-        _zoneSplit1 = value.clamp(1, _zoneSplit2 - 1);
-      } else {
-        _zoneSplit2 = value.clamp(_zoneSplit1 + 1, _channelCount - 1);
-      }
-    });
-  }
-
   void _addLog(String s) {
     if (!mounted) return;
     setState(() => _log.insert(0, s));
@@ -383,8 +342,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
   void dispose() {
     _stopLoop();
     _port?.close();
-    _ctrlStart.dispose();
-    _ctrlCount.dispose();
     _liveValues.dispose();
     super.dispose();
   }
@@ -503,8 +460,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
     ]);
   }
 
-  // ================== Тест ==================
-
   Widget _buildTestPanel() {
     return Card(
       margin: EdgeInsets.zero,
@@ -536,159 +491,20 @@ class _DmxHomePageState extends State<DmxHomePage> {
               ),
             ]),
             if (_testMode != TestMode.off) ...[
-              const SizedBox(height: 6),
-              Row(children: [
-                const Text('Target:',
-                    style: TextStyle(fontSize: 11)),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ToggleButtons(
-                    isSelected: [
-                      _testTarget == TestTarget.zones,
-                      _testTarget == TestTarget.fixture,
-                    ],
-                    onPressed: (i) {
-                      setState(() => _testTarget = TestTarget.values[i]);
-                    },
-                    constraints:
-                        const BoxConstraints(minWidth: 90, minHeight: 28),
-                    children: const [
-                      Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 6),
-                        child: Text('3 zones', style: TextStyle(fontSize: 11)),
-                      ),
-                      Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 6),
-                        child: Text('1 fixture', style: TextStyle(fontSize: 11)),
-                      ),
-                    ],
-                  ),
-                ),
-              ]),
-              const SizedBox(height: 6),
-              if (_testTarget == TestTarget.zones)
-                _buildZonesControls()
-              else
-                _buildFixtureControls(),
-              const SizedBox(height: 4),
+              const SizedBox(height: 2),
+              const Text(
+                'RGB RGB RGB … по всем 512 каналам',
+                style: TextStyle(fontSize: 10, color: Colors.grey),
+              ),
               _buildSpeedRow(),
               _buildMinMaxRow(),
-              const SizedBox(height: 4),
+              const SizedBox(height: 2),
               _buildLivePreview(),
             ],
           ],
         ),
       ),
     );
-  }
-
-  Widget _buildZonesControls() {
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      const Text(
-        'Границы зон (A / B / C):',
-        style: TextStyle(fontSize: 11),
-      ),
-      Row(children: [
-        const SizedBox(width: 6),
-        const Text('A end', style: TextStyle(fontSize: 10)),
-        Expanded(
-          child: Slider(
-            value: _zoneSplit1.toDouble(),
-            min: 1,
-            max: _channelCount - 2,
-            divisions: _channelCount - 3,
-            onChanged: (v) => _setZoneSplit(1, v.round()),
-          ),
-        ),
-        Text('$_zoneSplit1', style: const TextStyle(fontSize: 10)),
-      ]),
-      Row(children: [
-        const SizedBox(width: 6),
-        const Text('B end', style: TextStyle(fontSize: 10)),
-        Expanded(
-          child: Slider(
-            value: _zoneSplit2.toDouble(),
-            min: 2,
-            max: _channelCount - 1,
-            divisions: _channelCount - 3,
-            onChanged: (v) => _setZoneSplit(2, v.round()),
-          ),
-        ),
-        Text('$_zoneSplit2', style: const TextStyle(fontSize: 10)),
-      ]),
-      Text(
-        'A: 1–$_zoneSplit1  (${_zoneSplit1} ch)   '
-        'B: ${_zoneSplit1 + 1}–$_zoneSplit2  (${_zoneSplit2 - _zoneSplit1} ch)   '
-        'C: ${_zoneSplit2 + 1}–$_channelCount  (${_channelCount - _zoneSplit2} ch)',
-        style: const TextStyle(fontSize: 10, fontFamily: 'monospace'),
-      ),
-    ]);
-  }
-
-  Widget _buildFixtureControls() {
-    return Row(children: [
-      const SizedBox(width: 6),
-      const Text('Start ch', style: TextStyle(fontSize: 11)),
-      const SizedBox(width: 4),
-      SizedBox(
-        width: 56,
-        child: TextField(
-          controller: _ctrlStart,
-          keyboardType: TextInputType.number,
-          style: const TextStyle(fontSize: 12),
-          decoration: const InputDecoration(
-            isDense: true,
-            contentPadding: EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-            border: OutlineInputBorder(),
-          ),
-          onChanged: (s) {
-            final v = int.tryParse(s);
-            if (v != null && v >= 1 && v <= _channelCount) {
-              setState(() => _fixtureStart = v);
-            }
-          },
-          onSubmitted: (s) {
-            final v = (int.tryParse(s) ?? 1).clamp(1, _channelCount);
-            _ctrlStart.text = '$v';
-            setState(() => _fixtureStart = v);
-          },
-        ),
-      ),
-      const SizedBox(width: 12),
-      const Text('Count', style: TextStyle(fontSize: 11)),
-      const SizedBox(width: 4),
-      SizedBox(
-        width: 48,
-        child: TextField(
-          controller: _ctrlCount,
-          keyboardType: TextInputType.number,
-          style: const TextStyle(fontSize: 12),
-          decoration: const InputDecoration(
-            isDense: true,
-            contentPadding: EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-            border: OutlineInputBorder(),
-          ),
-          onChanged: (s) {
-            final v = int.tryParse(s);
-            if (v != null && v >= 1 && v <= 32) {
-              setState(() => _fixtureChannels = v);
-            }
-          },
-          onSubmitted: (s) {
-            final v = (int.tryParse(s) ?? 3).clamp(1, 32);
-            _ctrlCount.text = '$v';
-            setState(() => _fixtureChannels = v);
-          },
-        ),
-      ),
-      const SizedBox(width: 8),
-      const Expanded(
-        child: Text(
-          '3 → RGB, 4 → RGBW',
-          style: TextStyle(fontSize: 10, color: Colors.grey),
-        ),
-      ),
-    ]);
   }
 
   Widget _buildSpeedRow() {
@@ -736,8 +552,6 @@ class _DmxHomePageState extends State<DmxHomePage> {
     ]);
   }
 
-  // ============ Живое превью ============
-
   Widget _buildLivePreview() {
     return ValueListenableBuilder<(int, int, int)>(
       valueListenable: _liveValues,
@@ -745,31 +559,20 @@ class _DmxHomePageState extends State<DmxHomePage> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (_testTarget == TestTarget.zones)
-              SizedBox(
-                height: 20,
-                child: CustomPaint(
-                  painter: _ZoneBarPainter(
-                    total: _channelCount,
-                    split1: _zoneSplit1,
-                    split2: _zoneSplit2,
-                    va: v.$1,
-                    vb: v.$2,
-                    vc: v.$3,
-                  ),
+            SizedBox(
+              height: 18,
+              child: CustomPaint(
+                painter: _RgbPatternPainter(
+                  total: _channelCount,
+                  va: v.$1,
+                  vb: v.$2,
+                  vc: v.$3,
                 ),
-              )
-            else
-              _FixturePreview(
-                start: _fixtureStart,
-                count: _fixtureChannels,
-                va: v.$1,
-                vb: v.$2,
-                vc: v.$3,
               ),
+            ),
             const SizedBox(height: 2),
             Text(
-              'A=${v.$1}  B=${v.$2}  C=${v.$3}',
+              'A(R)=${v.$1}  B(G)=${v.$2}  C(B)=${v.$3}',
               style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
             ),
           ],
@@ -800,21 +603,17 @@ class _DmxHomePageState extends State<DmxHomePage> {
 }
 
 // ================================================================
-// Превью зон: полоса 512 каналов, три отрезка, яркость = значение
+// Превью: 512 полосок, каждая = один канал RGB-паттерна
 // ================================================================
 
-class _ZoneBarPainter extends CustomPainter {
+class _RgbPatternPainter extends CustomPainter {
   final int total;
-  final int split1;
-  final int split2;
   final int va;
   final int vb;
   final int vc;
 
-  const _ZoneBarPainter({
+  const _RgbPatternPainter({
     required this.total,
-    required this.split1,
-    required this.split2,
     required this.va,
     required this.vb,
     required this.vc,
@@ -822,85 +621,25 @@ class _ZoneBarPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final w = size.width;
+    final w = size.width / total;
     final h = size.height;
-    final wA = w * split1 / total;
-    final wB = w * (split2 - split1) / total;
-    final wC = w - wA - wB;
-    canvas.clipRect(Rect.fromLTWH(0, 0, w, h));
-    final p = Paint();
-    p.color = _scale(Colors.red, va);
-    canvas.drawRect(Rect.fromLTWH(0, 0, wA, h), p);
-    p.color = _scale(Colors.green, vb);
-    canvas.drawRect(Rect.fromLTWH(wA, 0, wB, h), p);
-    p.color = _scale(Colors.blue, vc);
-    canvas.drawRect(Rect.fromLTWH(wA + wB, 0, wC, h), p);
-  }
-
-  Color _scale(Color base, int v) {
-    final t = (v / 255).clamp(0.0, 1.0);
-    return Color.lerp(const Color(0xFF101010), base, t)!;
+    final paint = Paint();
+    for (int i = 0; i < total; i++) {
+      final v = switch (i % 3) { 0 => va, 1 => vb, _ => vc };
+      final t = (v / 255).clamp(0.0, 1.0);
+      final base = switch (i % 3) {
+        0 => Colors.red,
+        1 => Colors.green,
+        _ => Colors.blue,
+      };
+      paint.color = Color.lerp(const Color(0xFF101010), base, t)!;
+      canvas.drawRect(Rect.fromLTWH(i * w, 0, w + 0.5, h), paint);
+    }
   }
 
   @override
-  bool shouldRepaint(covariant _ZoneBarPainter old) =>
-      old.total != total ||
-      old.split1 != split1 ||
-      old.split2 != split2 ||
-      old.va != va ||
-      old.vb != vb ||
-      old.vc != vc;
-}
-
-// ================================================================
-// Превью прибора: квадраты по каналам с номерами и цветом по значению
-// ================================================================
-
-class _FixturePreview extends StatelessWidget {
-  final int start;
-  final int count;
-  final int va;
-  final int vb;
-  final int vc;
-
-  const _FixturePreview({
-    required this.start,
-    required this.count,
-    required this.va,
-    required this.vb,
-    required this.vc,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final n = count.clamp(1, 16);
-    return SizedBox(
-      height: 22,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: n,
-        separatorBuilder: (_, __) => const SizedBox(width: 2),
-        itemBuilder: (_, i) {
-          final v = switch (i % 3) { 0 => va, 1 => vb, _ => vc };
-          final t = (v / 255).clamp(0.0, 1.0);
-          final color = Color.lerp(Colors.black26, Colors.white, t)!;
-          return Container(
-            width: 34,
-            alignment: Alignment.center,
-            color: color,
-            child: Text(
-              '${start + i}',
-              style: TextStyle(
-                fontSize: 9,
-                color: t > 0.5 ? Colors.black : Colors.white,
-                fontFamily: 'monospace',
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
+  bool shouldRepaint(covariant _RgbPatternPainter old) =>
+      old.total != total || old.va != va || old.vb != vb || old.vc != vc;
 }
 
 // ================================================================
